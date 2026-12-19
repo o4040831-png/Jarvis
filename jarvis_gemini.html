@@ -1,0 +1,305 @@
+<!DOCTYPE html>
+<html lang="hi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Jarvis</title>
+<style>
+  :root{--bg:#0e1116;--fg:#e8edf2;--dim:#8a96a3;--line:#26303b;--c:#35c7e8;--ok:#5fe3a1;--warn:#ffb454}
+  *{box-sizing:border-box}
+  html,body{height:100%;margin:0}
+  body{background:var(--bg);color:var(--fg);font:16px/1.5 system-ui,sans-serif;display:flex;flex-direction:column;align-items:center;padding:20px;gap:18px}
+  h1{font-size:22px;font-weight:600;margin:8px 0 0;letter-spacing:.5px}
+  #orb{width:150px;height:150px;border-radius:50%;border:2px solid var(--line);background:radial-gradient(circle at 50% 40%,#16202b,#0e1116);color:var(--dim);font-size:15px;cursor:pointer;margin-top:10px;transition:border-color .2s,box-shadow .2s}
+  #orb:focus-visible{outline:2px solid var(--c);outline-offset:4px}
+  body[data-s=idle] #orb{border-color:var(--c);box-shadow:0 0 28px #35c7e833;color:var(--c)}
+  body[data-s=listening] #orb{border-color:var(--ok);box-shadow:0 0 40px #5fe3a166;color:var(--ok);animation:p 1.2s infinite}
+  body[data-s=thinking] #orb,body[data-s=speaking] #orb{border-color:var(--warn);box-shadow:0 0 34px #ffb45455;color:var(--warn)}
+  @keyframes p{50%{box-shadow:0 0 60px #5fe3a1aa}}
+  @media (prefers-reduced-motion:reduce){#orb{animation:none!important}}
+  #status{color:var(--dim);min-height:24px;text-align:center}
+  #log{width:100%;max-width:560px;flex:1;overflow-y:auto;display:flex;flex-direction:column;gap:10px}
+  .m{padding:10px 14px;border-radius:10px;border:1px solid var(--line);max-width:92%}
+  .u{align-self:flex-end;background:#16202b}
+  .j{align-self:flex-start}
+  details{width:100%;max-width:560px;color:var(--dim)}
+  input,textarea{width:100%;font-family:inherit;padding:10px;border-radius:8px;border:1px solid var(--line);background:#16202b;color:var(--fg);font:inherit;margin-top:8px}
+  a{color:var(--c)}
+  [hidden]{display:none!important}
+  .dim{color:var(--dim);font-size:14px;text-align:center}
+  .alarm{align-self:flex-start;padding:10px 16px;border-radius:10px;border:1px solid var(--ok);background:transparent;color:var(--ok);font:inherit;cursor:pointer}
+</style>
+</head>
+<body data-s="off">
+<h1>Jarvis</h1>
+<button id="orb" aria-label="Start Jarvis">शुरू करें</button>
+<div id="status">बटन दबाएँ, फिर बोलें: “Hey Jarvis”</div>
+<div id="alarms" class="dim"></div>
+<button id="stopbtn" class="alarm" hidden>अलार्म बंद करें</button>
+<div id="log"></div>
+<details id="set">
+  <summary>सेटिंग (Gemini API key)</summary>
+  <input id="key" class="cfg" type="password" placeholder="Gemini API key" autocomplete="off">
+  <input id="hau" class="cfg" placeholder="Home Assistant URL (https://...)" autocomplete="off">
+  <input id="hat" class="cfg" type="password" placeholder="Home Assistant long-lived token" autocomplete="off">
+  <input id="tvp" class="cfg" placeholder="TV entity, जैसे media_player.living_room_tv" autocomplete="off">
+  <input id="tvr" class="cfg" placeholder="TV remote entity, जैसे remote.living_room_tv" autocomplete="off">
+  <textarea id="devs" class="cfg" rows="3" placeholder="बाकी डिवाइस, हर लाइन में: bedroom light = light.bedroom"></textarea>
+  <p>Free key: <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">aistudio.google.com/apikey</a>. Key सिर्फ़ आपके डिवाइस में सेव होती है।</p>
+</details>
+
+<script>
+const MODEL = "gemini-2.5-flash";
+const WAKE = /([jgz]ar+[vw]is+h?|[जज़]ा?र्?व[ीिे]?[सशज़])/i;
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+const $ = id => document.getElementById(id);
+const orb = $("orb"), statusEl = $("status"), logEl = $("log"), keyEl = $("key");
+let state = "off", rec = null, history = [], wakeLock = null;
+
+document.querySelectorAll(".cfg").forEach(el => {
+  try { el.value = localStorage.getItem("j_" + el.id) || ""; } catch(e){}
+  el.addEventListener("change", () => { try { localStorage.setItem("j_" + el.id, el.value.trim()); } catch(e){} });
+});
+
+function setState(s, msg){ state = s; document.body.dataset.s = s; if(msg) statusEl.textContent = msg; }
+function add(text, cls){ const d = document.createElement("div"); d.className = "m " + cls; d.textContent = text; logEl.appendChild(d); logEl.scrollTop = logEl.scrollHeight; }
+
+function speak(text){
+  return new Promise(res => {
+    speechSynthesis.cancel();
+    const u = new SpeechSynthesisUtterance(text);
+    u.lang = /[\u0900-\u097F]/.test(text) ? "hi-IN" : "en-IN";
+    u.onend = u.onerror = res;
+    speechSynthesis.speak(u);
+  });
+}
+
+function listen(mode){
+  // mode "wake": continuous listening for the wake word. mode "question": one phrase.
+  stopRec();
+  const r = new SR();
+  rec = r;
+  let handled = false;
+  r.lang = "hi-IN";
+  r.interimResults = true;
+  r.continuous = mode === "wake";
+  r.maxAlternatives = 3;
+  r.onresult = async e => {
+    if(handled) return;
+    for(let i = e.resultIndex; i < e.results.length; i++){
+      const res = e.results[i];
+      const alts = Array.from(res).map(a => a.transcript.trim()).filter(Boolean);
+      if(!alts.length) continue;
+      statusEl.textContent = "सुना: " + alts[0];
+      if(mode === "wake"){
+        if(ringing){ if(alts.some(t => STOP.test(t) || WAKE.test(t))) stopRing(); continue; }
+        if(!res.isFinal) continue;
+        const hit = alts.find(t => WAKE.test(t));
+        if(!hit) continue;
+        handled = true; stopRec();
+        const m = hit.match(WAKE);
+        const rest = hit.slice(m.index + m[0].length).replace(/^[\s,.\-]+/, "");
+        await activate(rest);
+        return;
+      } else if(res.isFinal){
+        handled = true; stopRec();
+        await ask(alts[0]);
+        return;
+      }
+    }
+  };
+  r.onerror = e => {
+    if(e.error === "not-allowed" || e.error === "service-not-allowed"){
+      rec = null; orb.textContent = "शुरू करें";
+      setState("off", "माइक की अनुमति नहीं मिली। Chrome में इस साइट के लिए माइक Allow करें, फिर बटन दबाएँ");
+    } else if(e.error === "audio-capture") statusEl.textContent = "माइक नहीं मिला। कोई और ऐप माइक इस्तेमाल कर रही है?";
+    else if(e.error === "network") statusEl.textContent = "इंटरनेट चाहिए: Chrome की आवाज़ पहचान ऑनलाइन चलती है";
+    else if(e.error === "language-not-supported") statusEl.textContent = "यह भाषा इस ब्राउज़र में सपोर्ट नहीं है";
+  };
+  r.onend = () => {
+    setTimeout(() => {
+      if(rec === r && !handled && (state === "idle" || state === "listening")){ try { r.start(); } catch(e){} }
+    }, 250);
+  };
+  if(mode === "question") setTimeout(() => { if(rec === r && !handled){ stopRec(); backToIdle(); } }, 10000);
+  try { r.start(); } catch(e){}
+}
+
+function stopRec(){ if(rec){ const r = rec; rec = null; r.onend = null; try { r.abort(); } catch(e){} } }
+
+async function activate(inlineQuestion){
+  setState("speaking", "Yes sir");
+  await speak("Yes sir");
+  if(inlineQuestion.length > 2){ await ask(inlineQuestion); return; }
+  setState("listening", "सुन रहा हूँ…");
+  listen("question");
+}
+
+async function ask(q){
+  add(q, "u");
+  setState("thinking", "सोच रहा हूँ…");
+  let answer;
+  try { answer = await gemini(q); }
+  catch(err){ answer = err.message; }
+  add(answer, "j");
+  history.push({role:"user", parts:[{text:q}]}, {role:"model", parts:[{text:answer}]});
+  history = history.slice(-12);
+  setState("speaking", "बोल रहा हूँ…");
+  await speak(answer);
+  backToIdle();
+}
+
+function backToIdle(){ setState("idle", "“Hey Jarvis” बोलिए"); listen("wake"); }
+
+const TOOLS = [{functionDeclarations:[
+  {name:"tv_power", description:"Turn the TV on or off", parameters:{type:"OBJECT", properties:{state:{type:"STRING", enum:["on","off"]}}, required:["state"]}},
+  {name:"youtube_on_tv", description:"Open YouTube on the TV, optionally searching for something", parameters:{type:"OBJECT", properties:{query:{type:"STRING"}}}},
+  {name:"home_device", description:"Turn a smart home device on or off using its entity_id from the device list", parameters:{type:"OBJECT", properties:{domain:{type:"STRING", enum:["light","switch","fan","cover"]}, service:{type:"STRING", enum:["turn_on","turn_off","toggle"]}, entity_id:{type:"STRING"}}, required:["domain","service","entity_id"]}},
+  {name:"set_alarm", description:"Set an alarm for a clock time (24-hour). It rings on this device.", parameters:{type:"OBJECT", properties:{hour:{type:"INTEGER"}, minute:{type:"INTEGER"}, label:{type:"STRING"}}, required:["hour","minute"]}},
+  {name:"set_timer", description:"Set a countdown timer. It rings on this device.", parameters:{type:"OBJECT", properties:{seconds:{type:"INTEGER"}, label:{type:"STRING"}}, required:["seconds"]}},
+  {name:"cancel_alarms", description:"Cancel all alarms and timers", parameters:{type:"OBJECT", properties:{}}}
+]}];
+
+async function ha(domain, service, data){
+  const base = $("hau").value.trim().replace(/\/$/, ""), tok = $("hat").value.trim();
+  if(!base || !tok || !data.entity_id) return {error:"Home Assistant settings incomplete"};
+  const r = await fetch(`${base}/api/services/${domain}/${service}`, {method:"POST", headers:{Authorization:"Bearer " + tok, "Content-Type":"application/json"}, body:JSON.stringify(data)});
+  return r.ok ? {ok:true} : {error:"Home Assistant error " + r.status};
+}
+
+async function runTool(name, a){
+  try{
+    if(name === "tv_power") return await ha("media_player", "turn_" + a.state, {entity_id:$("tvp").value.trim()});
+    if(name === "youtube_on_tv"){
+      const url = a.query ? "https://www.youtube.com/results?search_query=" + encodeURIComponent(a.query) : "https://www.youtube.com";
+      return await ha("remote", "turn_on", {entity_id:$("tvr").value.trim(), activity:url});
+    }
+    if(name === "home_device"){
+      if(!String(a.entity_id).startsWith(a.domain + ".")) return {error:"entity does not match domain"};
+      return await ha(a.domain, a.service, {entity_id:a.entity_id});
+    }
+    if(name === "set_alarm"){
+      const d = new Date();
+      d.setHours(Math.min(23, Math.max(0, a.hour|0)), Math.min(59, Math.max(0, a.minute|0)), 0, 0);
+      if(d.getTime() <= Date.now()) d.setDate(d.getDate() + 1);
+      return {ok:true, rings_at: addAlarm(d.getTime(), a.label)};
+    }
+    if(name === "set_timer") return {ok:true, rings_at: addAlarm(Date.now() + Math.max(1, a.seconds|0) * 1000, a.label || "timer")};
+    if(name === "cancel_alarms"){ alarms = []; saveAlarms(); return {ok:true}; }
+  }catch(e){ return {error:String(e)}; }
+  return {error:"unknown tool"};
+}
+
+async function gemini(q){
+  const key = keyEl.value.trim();
+  if(!key){ $("set").open = true; throw new Error("पहले सेटिंग में Gemini API key डालें।"); }
+  const sys = "You are Jarvis, a personal voice assistant. Address the user as 'sir'. Reply in the same language the user spoke (Hindi, English or Hinglish). Keep answers short and conversational, 1-3 sentences, no markdown, no lists. Use the tools for TV, YouTube, lights and alarms; after a tool succeeds, confirm briefly. Alarms and timers ring on this device; confirm the exact time they will ring. Current local date and time: " + new Date().toString() + ". Other devices (name = entity_id):\n" + $("devs").value;
+  const contents = [...history, {role:"user", parts:[{text:q}]}];
+  for(let i = 0; i < 4; i++){
+    const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent?key=${encodeURIComponent(key)}`, {
+      method:"POST", headers:{"Content-Type":"application/json"},
+      body: JSON.stringify({systemInstruction:{parts:[{text:sys}]}, tools:TOOLS, contents})
+    });
+    const j = await r.json();
+    if(!r.ok) throw new Error("Error: " + (j.error?.message || r.status));
+    const parts = j.candidates?.[0]?.content?.parts || [];
+    const calls = parts.filter(p => p.functionCall);
+    if(!calls.length) return parts.map(p => p.text || "").join("") || "कोई जवाब नहीं मिला।";
+    contents.push({role:"model", parts});
+    const resp = [];
+    for(const c of calls) resp.push({functionResponse:{name:c.functionCall.name, response:await runTool(c.functionCall.name, c.functionCall.args || {})}});
+    contents.push({role:"user", parts:resp});
+  }
+  return "काम पूरा नहीं हो पाया।";
+}
+
+let alarms = [], ringing = null, actx = null;
+const STOP = /(stop|stup|band|बंद|रुको|रुक|चुप|स्टॉप)/i;
+try { alarms = JSON.parse(localStorage.getItem("j_alarms") || "[]"); } catch(e){}
+function renderAlarms(){
+  $("alarms").textContent = alarms.length ? "अलार्म: " + alarms.map(a => new Date(a.t).toLocaleString([], {day:"numeric", month:"short", hour:"2-digit", minute:"2-digit"}) + (a.label ? " " + a.label : "")).join("  |  ") : "";
+}
+function saveAlarms(){ try { localStorage.setItem("j_alarms", JSON.stringify(alarms)); } catch(e){} renderAlarms(); }
+function addAlarm(t, label){ alarms.push({t, label: label || ""}); alarms.sort((x, y) => x.t - y.t); saveAlarms(); return new Date(t).toLocaleString(); }
+function beep(){
+  if(!actx) return;
+  for(let i = 0; i < 3; i++){
+    const o = actx.createOscillator(), g = actx.createGain(), t0 = actx.currentTime + i * 0.5;
+    o.frequency.value = 880; g.gain.value = 0.3; o.connect(g); g.connect(actx.destination); o.start(t0); o.stop(t0 + 0.25);
+  }
+}
+function startRing(a){ ringing = {label:a.label, n:0, timer:null}; $("stopbtn").hidden = false; ringStep(); }
+function ringStep(){
+  if(!ringing) return;
+  if(ringing.n++ >= 20){ stopRing(); return; }
+  beep();
+  speechSynthesis.cancel();
+  const u = new SpeechSynthesisUtterance("Sir, " + (ringing.label ? ringing.label + " का" : "अलार्म का") + " समय हो गया है।");
+  u.lang = "hi-IN"; speechSynthesis.speak(u);
+  ringing.timer = setTimeout(ringStep, 9000);
+}
+function stopRing(){ if(!ringing) return; clearTimeout(ringing.timer); ringing = null; $("stopbtn").hidden = true; speechSynthesis.cancel(); }
+$("stopbtn").addEventListener("click", stopRing);
+setInterval(() => {
+  const now = Date.now();
+  if(ringing || (state !== "idle" && state !== "off")) return;
+  const due = alarms.filter(a => a.t <= now);
+  if(!due.length) return;
+  alarms = alarms.filter(a => a.t > now); saveAlarms(); startRing(due[0]);
+}, 1000);
+renderAlarms();
+
+async function keepAwake(){ try { wakeLock = await navigator.wakeLock.request("screen"); } catch(e){} }
+
+window.addEventListener("error", e => { statusEl.textContent = "त्रुटि: " + e.message; });
+window.addEventListener("unhandledrejection", e => { statusEl.textContent = "त्रुटि: " + (e.reason && e.reason.message || e.reason); });
+
+(function envCheck(){
+  let msg = "तैयार ✓ बटन दबाएँ, फिर बोलें: “Hey Jarvis”";
+  if(window.self !== window.top) msg = "यह पेज किसी प्रीव्यू के अंदर खुला है, यहाँ माइक नहीं चलेगा। लिंक को Chrome में खोलें।";
+  else if(location.protocol === "file:") msg = "फ़ाइल सीधे खुली है। इसे Netlify जैसे https लिंक पर डालकर Chrome में खोलें।";
+  else if(!window.isSecureContext) msg = "यह पेज सुरक्षित (https) लिंक पर नहीं है, इसलिए माइक नहीं चलेगा।";
+  else if(!SR) msg = "यह ब्राउज़र आवाज़ पहचान सपोर्ट नहीं करता। Chrome इस्तेमाल करें।";
+  statusEl.textContent = msg;
+})();
+
+async function micCheck(){
+  if(!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) throw new Error("इस पेज को माइक नहीं मिल सकता। लिंक को सीधे Chrome में https पर खोलें।");
+  try {
+    const st = await navigator.mediaDevices.getUserMedia({audio:true});
+    st.getTracks().forEach(t => t.stop());
+  } catch(e){
+    if(e.name === "NotAllowedError" || e.name === "SecurityError") throw new Error("माइक की अनुमति बंद है। Chrome में एड्रेस बार के पास ताला आइकन दबाकर माइक Allow करें, फिर पेज रीफ़्रेश करें।");
+    if(e.name === "NotFoundError") throw new Error("इस डिवाइस में माइक नहीं मिला।");
+    throw new Error("माइक शुरू नहीं हो पाया: " + e.name);
+  }
+}
+
+let starting = false;
+orb.addEventListener("click", async () => {
+  if(starting) return;
+  try {
+    if(!SR){ statusEl.textContent = "यह ब्राउज़र आवाज़ पहचान सपोर्ट नहीं करता। Chrome इस्तेमाल करें।"; return; }
+    if(state === "off"){
+      starting = true;
+      statusEl.textContent = "माइक चालू हो रहा है…";
+      try { actx = actx || new (window.AudioContext || window.webkitAudioContext)(); actx.resume(); } catch(e){}
+      try { speechSynthesis.speak(new SpeechSynthesisUtterance("")); } catch(e){}
+      await micCheck();
+      try { keepAwake(); } catch(e){}
+      orb.textContent = "Jarvis चालू";
+      backToIdle();
+    } else {
+      stopRec(); try { speechSynthesis.cancel(); } catch(e){}
+      orb.textContent = "शुरू करें";
+      setState("off", "बंद है। बटन दबाकर शुरू करें");
+    }
+  } catch(err){
+    orb.textContent = "शुरू करें";
+    setState("off", err.message);
+  } finally { starting = false; }
+});
+document.addEventListener("visibilitychange", () => { if(document.visibilityState === "visible" && state !== "off") keepAwake(); });
+</script>
+</body>
+</html>
