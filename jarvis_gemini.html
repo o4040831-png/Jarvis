@@ -25,6 +25,9 @@
   details{width:100%;max-width:560px;color:var(--dim)}
   input,textarea{width:100%;font-family:inherit;padding:10px;border-radius:8px;border:1px solid var(--line);background:#16202b;color:var(--fg);font:inherit;margin-top:8px}
   a{color:var(--c)}
+  input[type=range]{padding:0}
+  label{display:block;margin-top:10px}
+  .vb{margin:8px 8px 0 0;padding:8px 12px;border-radius:8px;border:1px solid var(--line);background:#16202b;color:var(--fg);font:inherit;cursor:pointer}
   [hidden]{display:none!important}
   .dim{color:var(--dim);font-size:14px;text-align:center}
   .alarm{align-self:flex-start;padding:10px 16px;border-radius:10px;border:1px solid var(--ok);background:transparent;color:var(--ok);font:inherit;cursor:pointer}
@@ -40,24 +43,48 @@
 <details id="set">
   <summary>सेटिंग (Gemini API key)</summary>
   <input id="key" class="cfg" type="password" placeholder="Gemini API key" autocomplete="off">
+  <input id="model" class="cfg" placeholder="Model (leave empty = gemini-3.5-flash-lite)" autocomplete="off">
   <input id="hau" class="cfg" placeholder="Home Assistant URL (https://...)" autocomplete="off">
   <input id="hat" class="cfg" type="password" placeholder="Home Assistant long-lived token" autocomplete="off">
   <input id="tvp" class="cfg" placeholder="TV entity, जैसे media_player.living_room_tv" autocomplete="off">
   <input id="tvr" class="cfg" placeholder="TV remote entity, जैसे remote.living_room_tv" autocomplete="off">
   <textarea id="devs" class="cfg" rows="3" placeholder="बाकी डिवाइस, हर लाइन में: bedroom light = light.bedroom"></textarea>
   <p>Free key: <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">aistudio.google.com/apikey</a>. Key सिर्फ़ आपके डिवाइस में सेव होती है।</p>
+  <hr style="border-color:var(--line)">
+  <label>Reply language / जवाब की भाषा
+    <select id="lang" class="cfg">
+      <option value="auto">Same as I speak</option>
+      <option value="mix">Hindi + English mix</option>
+      <option value="en">English only</option>
+      <option value="hi">Hindi only</option>
+    </select></label>
+  <label>I speak / मैं बोलता हूँ
+    <select id="rlang" class="cfg">
+      <option value="hi-IN">Hindi + English (best for mixing)</option>
+      <option value="en-IN">English only</option>
+    </select></label>
+  <label>My preferences / मेरी पसंद (for example: “Call me boss”, “Keep answers to two sentences”)
+    <textarea id="prefs" class="cfg" rows="3"></textarea></label>
+  <hr style="border-color:var(--line)">
+  <label>आवाज़ (अंग्रेज़ी जवाबों के लिए)<select id="voice" class="cfg"></select></label>
+  <label>पिच (भारीपन): <span id="pv"></span><input id="pitch" class="cfg" type="range" min="0.1" max="2" step="0.1" value="1"></label>
+  <label>रफ़्तार: <span id="rv"></span><input id="rate" class="cfg" type="range" min="0.5" max="1.5" step="0.05" value="1"></label>
+  <button type="button" class="vb" id="ultron">भारी रोबोटिक आवाज़</button>
+  <button type="button" class="vb" id="normalv">सामान्य आवाज़</button>
+  <button type="button" class="vb" id="testv">आवाज़ सुनें</button>
 </details>
 
 <script>
-const MODEL = "gemini-2.5-flash";
+const DEFAULT_MODEL = "gemini-3.5-flash-lite";
 const WAKE = /([jgz]ar+[vw]is+h?|[जज़]ा?र्?व[ीिे]?[सशज़])/i;
 const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
 const $ = id => document.getElementById(id);
+const pitchEl = $("pitch"), rateEl = $("rate"), voiceEl = $("voice");
 const orb = $("orb"), statusEl = $("status"), logEl = $("log"), keyEl = $("key");
 let state = "off", rec = null, history = [], wakeLock = null;
 
 document.querySelectorAll(".cfg").forEach(el => {
-  try { el.value = localStorage.getItem("j_" + el.id) || ""; } catch(e){}
+  try { const v = localStorage.getItem("j_" + el.id); if(v !== null) el.value = v; } catch(e){}
   el.addEventListener("change", () => { try { localStorage.setItem("j_" + el.id, el.value.trim()); } catch(e){} });
 });
 
@@ -68,7 +95,15 @@ function speak(text){
   return new Promise(res => {
     speechSynthesis.cancel();
     const u = new SpeechSynthesisUtterance(text);
-    u.lang = /[\u0900-\u097F]/.test(text) ? "hi-IN" : "en-IN";
+    const hi = /[\u0900-\u097F]/.test(text);
+    u.lang = hi ? "hi-IN" : "en-IN";
+    try {
+      const vs = speechSynthesis.getVoices();
+      const v = hi ? vs.find(x => /^hi/i.test(x.lang)) : vs.find(x => x.name === voiceEl.value);
+      if(v){ u.voice = v; u.lang = v.lang; }
+    } catch(e){}
+    u.pitch = parseFloat(pitchEl.value) || 1;
+    u.rate = parseFloat(rateEl.value) || 1;
     u.onend = u.onerror = res;
     speechSynthesis.speak(u);
   });
@@ -80,7 +115,7 @@ function listen(mode){
   const r = new SR();
   rec = r;
   let handled = false;
-  r.lang = "hi-IN";
+  r.lang = $("rlang").value || "hi-IN";
   r.interimResults = true;
   r.continuous = mode === "wake";
   r.maxAlternatives = 3;
@@ -193,10 +228,10 @@ async function runTool(name, a){
 async function gemini(q){
   const key = keyEl.value.trim();
   if(!key){ $("set").open = true; throw new Error("पहले सेटिंग में Gemini API key डालें।"); }
-  const sys = "You are Jarvis, a personal voice assistant. Address the user as 'sir'. Reply in the same language the user spoke (Hindi, English or Hinglish). Keep answers short and conversational, 1-3 sentences, no markdown, no lists. Use the tools for TV, YouTube, lights and alarms; after a tool succeeds, confirm briefly. Alarms and timers ring on this device; confirm the exact time they will ring. Current local date and time: " + new Date().toString() + ". Other devices (name = entity_id):\n" + $("devs").value;
+  const sys = "You are Jarvis, a personal voice assistant. Address the user as 'sir'. " + langRule() + " Keep answers short and conversational, 1-3 sentences, no markdown, no lists. Use the tools for TV, YouTube, lights and alarms; after a tool succeeds, confirm briefly. Alarms and timers ring on this device; confirm the exact time they will ring. Current local date and time: " + new Date().toString() + ". Other devices (name = entity_id):\n" + $("devs").value + "\nUser preferences (follow them): " + $("prefs").value;
   const contents = [...history, {role:"user", parts:[{text:q}]}];
   for(let i = 0; i < 4; i++){
-    const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent?key=${encodeURIComponent(key)}`, {
+    const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${$("model").value.trim() || DEFAULT_MODEL}:generateContent?key=${encodeURIComponent(key)}`, {
       method:"POST", headers:{"Content-Type":"application/json"},
       body: JSON.stringify({systemInstruction:{parts:[{text:sys}]}, tools:TOOLS, contents})
     });
@@ -248,6 +283,40 @@ setInterval(() => {
   alarms = alarms.filter(a => a.t > now); saveAlarms(); startRing(due[0]);
 }, 1000);
 renderAlarms();
+
+function langRule(){
+  const l = $("lang").value;
+  if(l === "en") return "Always reply in English only.";
+  if(l === "hi") return "Always reply in Hindi, written in Devanagari script.";
+  if(l === "mix") return "Reply in a natural mix of Hindi and English (Hinglish): write Hindi words in Devanagari and English words in Latin script.";
+  return "Reply in the same language the user spoke (Hindi, English or Hinglish).";
+}
+$("rlang").addEventListener("change", () => { if(state === "idle") listen("wake"); });
+function showVals(){ $("pv").textContent = pitchEl.value; $("rv").textContent = rateEl.value; }
+function loadVoices(){
+  let vs = []; try { vs = speechSynthesis.getVoices(); } catch(e){}
+  let saved = ""; try { saved = localStorage.getItem("j_voice") || ""; } catch(e){}
+  voiceEl.innerHTML = "";
+  const d = document.createElement("option"); d.value = ""; d.textContent = "डिफ़ॉल्ट"; voiceEl.appendChild(d);
+  vs.filter(v => /^en/i.test(v.lang)).forEach(v => {
+    const o = document.createElement("option"); o.value = v.name; o.textContent = v.name + " (" + v.lang + ")"; voiceEl.appendChild(o);
+  });
+  voiceEl.value = saved;
+}
+function store(k, v){ try { localStorage.setItem("j_" + k, v); } catch(e){} }
+function setPreset(p, r){ pitchEl.value = p; rateEl.value = r; showVals(); store("pitch", p); store("rate", r); }
+try { speechSynthesis.addEventListener("voiceschanged", loadVoices); } catch(e){}
+loadVoices(); showVals();
+pitchEl.addEventListener("input", showVals);
+rateEl.addEventListener("input", showVals);
+$("ultron").addEventListener("click", () => {
+  setPreset(0.2, 0.8);
+  const m = [...voiceEl.options].find(o => o.value && /male|david|daniel|alex|rishi|guy/i.test(o.value) && !/female/i.test(o.value));
+  if(m){ voiceEl.value = m.value; store("voice", m.value); }
+  speak("Yes sir. I am listening.");
+});
+$("normalv").addEventListener("click", () => { setPreset(1, 1); voiceEl.value = ""; store("voice", ""); speak("Yes sir."); });
+$("testv").addEventListener("click", () => speak("Yes sir. I am listening."));
 
 async function keepAwake(){ try { wakeLock = await navigator.wakeLock.request("screen"); } catch(e){} }
 
